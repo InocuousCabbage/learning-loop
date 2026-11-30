@@ -17,6 +17,8 @@ Usage:
     python3 parse_transcript.py <transcript.jsonl> --json         # machine log
     python3 parse_transcript.py <transcript.jsonl> --json --cap 400
     python3 parse_transcript.py --latest                          # newest session, this cwd's project
+    python parse_transcript.py --session <id> --with-subagents --trouble --skills-file <f> --json
+                                                                  # agent trouble across a whole session
 
 Stdlib only. No install.
 """
@@ -25,6 +27,8 @@ import glob
 import json
 import os
 import sys
+
+from tracker_config import config_dir
 
 
 def _summ(v, cap):
@@ -46,8 +50,9 @@ def latest_transcript():
     Claude Code names project dirs after the working directory with slashes
     turned to dashes. We match on the cwd's basename to avoid guessing the
     full slug, then fall back to the newest jsonl anywhere under projects/.
+    projects/ is under CLAUDE_CONFIG_DIR when it is set, else ~/.claude.
     """
-    root = os.path.expanduser("~/.claude/projects")
+    root = os.path.join(config_dir(), "projects")
     cwd_slug = os.getcwd().replace("/", "-")
     candidates = []
     for d in glob.glob(os.path.join(root, "*")):
@@ -131,10 +136,24 @@ def parse(path, cap):
     return events, stats
 
 
+SELF_CHECK_FAILED = ("SELF-CHECK FAILED: parsed lines but found zero tool_use blocks. "
+                     "Either the session truly used no tools, or the JSONL structure is "
+                     "not what this parser expects (tool calls nest in message.content). "
+                     "Do NOT report 'the agent did nothing' from this -- verify the file.")
+
+
 def main():
+    # Results carry non-ASCII; a cp1252 console or pipe must not crash a print.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="Parse a Claude Code JSONL transcript into an ordered tool log.")
     ap.add_argument("transcript", nargs="?", help="Path to the .jsonl session file")
     ap.add_argument("--latest", action="store_true", help="Use the newest session for this cwd's project")
+    ap.add_argument("--session", help="A session id: read <config>/projects/*/<id>.jsonl")
+    ap.add_argument("--with-subagents", action="store_true",
+                    help="Also read the session's subagent and workflow agent transcripts")
+    ap.add_argument("--skills-file", help="`tracker.py skills` output: which /commands count as skill loads")
+    ap.add_argument("--trouble", action="store_true", help="Emit only agent-trouble candidates (skillhub-log)")
     ap.add_argument("--json", action="store_true", help="Emit the machine-readable event log as JSON")
     ap.add_argument("--cap", type=int, default=300, help="Max chars per input/result summary (default 300)")
     ap.add_argument("--self-check", action="store_true",
@@ -142,7 +161,13 @@ def main():
     args = ap.parse_args()
 
     path = args.transcript
-    if args.latest or not path:
+    if args.session:
+        import trouble
+        path = trouble.find_session(args.session)
+        if not path:
+            print(f"ERROR: no transcript for session {args.session}", file=sys.stderr)
+            sys.exit(2)
+    elif args.latest or not path:
         path = latest_transcript()
         if not path:
             print("ERROR: no transcript found. Pass a path explicitly.", file=sys.stderr)
@@ -152,14 +177,14 @@ def main():
         print(f"ERROR: transcript not found: {path}", file=sys.stderr)
         sys.exit(2)
 
+    if args.with_subagents or args.skills_file or args.trouble:
+        session_main(args, path)
+        return
+
     events, stats = parse(path, args.cap)
 
     if args.self_check and stats["tool_use"] == 0 and stats["lines"] > 0:
-        print("SELF-CHECK FAILED: parsed lines but found zero tool_use blocks. "
-              "Either the session truly used no tools, or the JSONL structure is "
-              "not what this parser expects (tool calls nest in message.content). "
-              "Do NOT report 'the agent did nothing' from this -- verify the file.",
-              file=sys.stderr)
+        print(SELF_CHECK_FAILED, file=sys.stderr)
         sys.exit(3)
 
     if args.json:
@@ -178,6 +203,37 @@ def main():
         print(f"      in : {ev['input']}")
         if ev["result"] is not None:
             print(f"      out: {ev['result']}")
+
+
+def session_main(args, path):
+    """The session-wide log (--with-subagents / --skills-file), or only its trouble candidates (--trouble)."""
+    import trouble
+    result = trouble.scan(path, args.with_subagents, trouble.load_skill_names(args.skills_file), args.cap)
+    main_file = result["files"][0]
+    if args.self_check and main_file["tool_use"] == 0 and main_file["lines"] > 0:
+        print(SELF_CHECK_FAILED, file=sys.stderr)
+        sys.exit(3)
+    key = "candidates" if args.trouble else "events"
+    if args.json:
+        print(json.dumps({"transcript": path, "files": result["files"], "stats": result["stats"],
+                          "skills": result["skills"], key: result[key]}, ensure_ascii=False, indent=2))
+        return
+    s = result["stats"]
+    print(f"transcript: {path}")
+    print(f"files={s['files']} tool_calls={s['tool_use']} errors={s['errors']} candidates={s['candidates']}")
+    for run in result["skills"]:
+        print(f"run: {run['skill']} | first {run['first_ts']} | tools {run['tool_calls']} | "
+              f"errors {run['errors']} | file {run['file'] or '-'}")
+    print("-" * 60)
+    for r in result[key]:
+        flag = f" [{r['signal']}]" if r.get("signal") else (" [ERROR]" if r["error"] else "")
+        print(f"[{r['i']:>4}] {r['source']} | skill={r['skill']} | {r['tool'] or 'text'}{flag}")
+        if r["input"]:
+            print(f"       in : {r['input']}")
+        if r["result"] is not None:
+            print(f"       out: {r['result']}")
+        if r["note"]:
+            print(f"       note: {r['note']}")
 
 
 if __name__ == "__main__":

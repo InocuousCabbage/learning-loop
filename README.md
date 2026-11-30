@@ -1,252 +1,164 @@
-# Correction Loop
+# learning-loop
 
-A system that catches every correction — every time a human says "no, do it this
-way," states a preference, or repeats themselves to get the output they wanted —
-and turns it into a **tracked, applied, and proven fix** to the skill that should
-have handled it in the first place. A correction not written down is one you make
-again next time; this closes that loop.
+A Claude Code plugin with three skills that learn from finished sessions:
 
-It has two halves, backed by two SQL tables.
+- **skillhub-log** reads a finished conversation and its transcripts. It files each correction you made, and each time an agent ran into trouble running a skill, as an issue against the skill that should have handled it. It scores every skill run in the session. A mistake or correction that no skill covers becomes a lesson instead.
+- **learning-loop** fixes skills. APPLY mode takes a skill's open issues, rewrites its `SKILL.md` to handle them, shows you the before and after, and closes an issue only when the change that handles it can be pointed at. AUDIT mode scores one skill run from its transcript, runs a four-question after action review, writes a lesson and a fix plan, and on the next run shows whether the fix moved the score.
+- **dream** consolidates one project's memory from its recent transcripts: it adds what you said, removes duplicates, makes dates absolute and resolves contradictions. It also tidies the shared lessons file. See [skills/dream/README.md](skills/dream/README.md).
 
-```
-                 CAPTURE                          APPLY
-   conversation ─────────▶  Issues (tracker DB) ─────────▶  rewritten skill
-   (skillhub-log)                                (learning-loop APPLY)
-      reads a transcript,      one deduped,          rewrites the SKILL.md,
-      routes each correction   routed row per        proves the fix handles
-      to the right skill,      real correction       the issue, closes it
-      dedupes, files an issue                        ON PROOF — never on save
-```
+Run them as `/learning-loop:skillhub-log`, `/learning-loop:learning-loop` and `/learning-loop:dream`, or ask in plain words ("log this chat", "fix skill X's issues").
 
-- **CAPTURE** (`skillhub-log`) reads a finished conversation, finds every
-  correction, routes each to the one skill that should have handled it, dedupes
-  against that skill's already-open issues, and files a new Issue row for the rest.
-- **APPLY** (`learning-loop`, APPLY mode) reads a skill's open issues, rewrites
-  that skill's `SKILL.md` surgically to handle each one, shows the before/after,
-  and — on approval — closes each issue **only once the fix is shown to work**.
-  `learning-loop` also has an AUDIT mode that scores a run against a transcript and
-  proves a fix moved the score on the next run; APPLY is the half wired to the
-  tracker DB.
-
-The two skills are kept deliberately separate: reading a chat for corrections is
-different work from rewriting a skill and proving the rewrite helped. An issue is
-filed by whoever read the conversation and closed by whoever can prove the fix.
-
----
-
-## The two tables
-
-The tracker DB is two tables — **Skills** and **Issues** — reached through one
-helper, `tracker.py`, shared by both skills so the schema knowledge lives in one
-place and cannot drift.
-
-### `skills` — one row per skill, the routing targets and the backlog counters
-
-| column         | type            | role |
-|----------------|-----------------|------|
-| `skill_name`   | text, PK        | unique per skill; the routing key CAPTURE matches corrections to |
-| `what_it_does` | text, nullable  | one-line description of the skill, used when routing |
-| `stage`        | varchar, CHECK IN (`planned`,`live`) | lifecycle state of the skill |
-| `open_issues`  | integer, NOT NULL, default 0 | denormalized count of that skill's open issues; drives surfacing |
-| `last_updated` | date            | last time the row's counters were recounted |
-
-### `issues` — one row per real correction
-
-| column           | type            | role |
-|------------------|-----------------|------|
-| `id`             | big autoincrement int, PK | issue id; used to close a single issue |
-| `skill_name`     | text, NOT NULL → `skills.skill_name` | which skill this correction belongs to |
-| `title`          | text, NOT NULL  | the change, written as an instruction |
-| `what_to_change` | text, nullable  | the standalone detail: the trigger, the user's wording, the concrete behaviour to change |
-| `status`         | varchar, CHECK IN (`open`,`closed`), default `open` | open until the fix is proven |
-| `date_filed`     | date, default today | when the correction was captured |
-
-`open_issues` on the Skills row is a cached count of that skill's `status='open'`
-rows; `tracker.py recount` recomputes it. Surfacing (below) reads that count to
-decide which skills have a big enough backlog to be worth a rewrite pass.
-
----
-
-## Standing up the database
-
-Three runnable DDL files live in `ddl/`. Pick the one for your platform.
-
-| file                    | platform            | identity column                       | date default                    |
-|-------------------------|---------------------|---------------------------------------|---------------------------------|
-| `ddl/postgres.sql`      | Postgres / Supabase | `BIGINT GENERATED ALWAYS AS IDENTITY` | `DEFAULT CURRENT_DATE`          |
-| `ddl/sqlserver.sql`     | Azure SQL / SQL Server (T-SQL) | `BIGINT IDENTITY(1,1)`     | `DEFAULT CAST(GETDATE() AS DATE)` |
-| `ddl/portable-ansi.sql` | reference baseline (ANSI types) | documents both seams, runs neither by default | — |
-
-`portable-ansi.sql` is the reference: it fixes the column names, CHECK
-constraints, and the foreign key, and its header comment names the two portability
-seams (the identity column and the date default) and how each platform diverges.
-The two platform files are the ones you actually run.
-
-`tracker.py` itself talks to **Postgres** through the `psql` client, so if you are
-using the tracker as shipped, stand up `ddl/postgres.sql`. The SQL Server DDL is
-provided for portability of the schema, not for `tracker.py` as written.
-
-### Steps
-
-1. Create the tables:
-
-   ```bash
-   # Postgres / Supabase
-   psql "$SUPABASE_DB_URL" -f ddl/postgres.sql
-   ```
-
-2. Provide the connection to the tools via the **`SUPABASE_DB_URL`** environment
-   variable (the IPv4 session-pooler connection string). `tracker.py` reads it from
-   the environment first, and falls back to a `SUPABASE_DB_URL=` line in an org
-   `secrets.env` if the env var is unset.
-
-   ```bash
-   export SUPABASE_DB_URL='postgresql://user:pass@host:port/dbname'
-   ```
-
-   > **Secrets are never committed.** This repo contains no `secrets.env`, no
-   > connection string, and no key. The `.gitignore` excludes `secrets.env`,
-   > `.env`, and `*.key`. Supply the URL at runtime via the env var (or an
-   > untracked local `secrets.env`).
-
-3. Verify the connection:
-
-   ```bash
-   python3 skills/learning-loop/scripts/tracker.py ping
-   # -> ok, N skills, M issues
-   ```
-
----
-
-## `tracker.py` — the shared DB helper
-
-Stdlib-only Python; talks to Postgres through `psql` (no driver to install).
-User-supplied text is inlined as a Postgres dollar-quoted literal built in Python
-with a tag guaranteed absent from the value, so any title or note — quotes,
-semicolons, a stray `DROP` — is treated as data, not SQL.
-
-| command | what it does |
-|---------|--------------|
-| `tracker.py ping` | verify the connection; prints skill and issue counts |
-| `tracker.py skills [--json] [--min N]` | every skill: `skill_name`, `open_issues`, `stage` (optionally only those with ≥ N open) |
-| `tracker.py skill-exists <name>` | exit 0 if the skill row exists, 1 if not |
-| `tracker.py highest-open` | the skill with the most open issues (what needs work most) |
-| `tracker.py issues <skill> [--status open\|all]` | that skill's issues (default: open only) as JSON |
-| `tracker.py file-issue <skill> --title T --what W [--date YYYY-MM-DD]` | file one new open issue |
-| `tracker.py close-issue <id>` | set one issue to `closed`, by id |
-| `tracker.py recount <skill>` | `open_issues = count(open)`, `last_updated = today` |
-
-CAPTURE uses `skills`, `issues`, `file-issue`, `recount`. APPLY uses `highest-open`,
-`issues`, `close-issue`, `recount`.
-
----
-
-## How the skills wire together
-
-- **`skills/skillhub-log/`** = **CAPTURE.** Triggered at the end of a working
-  session ("log this chat," "we're done," "capture my corrections"). Pulls the
-  skill list, extracts every correction, routes each to the one skill whose
-  `skill_name` should have handled it, dedupes against that skill's open issues,
-  files one Issue row per remaining correction, and recounts. Files nothing when a
-  correction is a one-off, is already an open issue, or no skill covers it (in the
-  last case it proposes a new skill and files nothing). A zero-correction
-  conversation is a valid result — it does not manufacture issues.
-
-- **`skills/learning-loop/`** = **AUDIT + APPLY.** APPLY mode empties a skill's
-  Issues queue: pick one skill (`highest-open` or a named one), read its open
-  issues, rewrite the `SKILL.md` surgically to handle each, show the before/after,
-  and on GO save, prove each issue is handled by pointing at the exact
-  before→after change, close only the proven-handled issues by id, and recount.
-  **Close-on-proof, never close-on-save** is the rule that makes it a loop and not
-  a blind rewriter. AUDIT mode is the transcript-scored half — it parses a session
-  JSONL into a tool log (`parse_transcript.py`), scores the run across 5 dimensions
-  (`/50`), writes a forward-loaded lesson (`append_lesson.py`), records the score
-  (`score_history.py`), and on the next run proves whether the fix moved the number
-  (MOVED / FLAT / REGRESSED).
-
-`skillhub-log` fills the Issues queue; `learning-loop` APPLY empties it and proves
-each fix.
-
-### Scripts in `skills/learning-loop/scripts/`
-
-| script | role |
-|--------|------|
-| `tracker.py` | the shared Skills/Issues DB helper (above) |
-| `parse_transcript.py` | turns a Claude Code JSONL session into an ordered tool log — the ground truth an AUDIT reads instead of memory; `--self-check` guards the flat-parse false zero |
-| `append_lesson.py` | appends a dated, measurement-anchored lesson to a forward-loaded `LESSONS.md` |
-| `score_history.py` | records each audit's 5-dimension score and judges whether the previous run's fix moved the total |
-
----
-
-## How the orchestration runs it
-
-The loop runs itself nightly and surfaces its backlog every morning; the rewrite
-step is always gated on a human GO.
-
-- **Nightly `skill-capture` cron** (daemon-managed; runs every night): runs
-  `skillhub-log` CAPTURE over the day's conversations, routing each correction to a
-  skill and filing deduped Issue rows. This is what keeps the Issues queue current
-  without anyone having to remember to "log this chat." (The cron's daemon config
-  lives outside this repo — it is scheduled by the cortextOS daemon, not by a file
-  here — so it is described here as prose rather than shipped.)
-
-- **`orchestration/skill-tracker-surface.sh`** — the SURFACE half of the loop, and
-  read-only. Given a threshold (default 3), it pings the tracker and lists the
-  skills at/over that many open issues — the candidates for a `learning-loop` APPLY
-  pass. It never rewrites anything; it only names candidates for a human GO. Exit
-  codes: `0` with a list (or "nothing to work"), `2` if the connection is not
-  configured (which must be reported as a gap, not read as "clear").
-
-  ```bash
-  bash orchestration/skill-tracker-surface.sh 3   # skills with >= 3 open issues
-  ```
-
-- **Morning review, Phase 0F ("Skill Tracker surfacing")** — the orchestrator's
-  daily morning-review skill runs `skill-tracker-surface.sh 3` as one phase. If
-  nothing surfaces, it notes "Skill Tracker clear" and moves on. If skills surface,
-  it folds a one-line "Skills needing a rewrite pass" item into the morning
-  briefing — naming each skill and its open-issue count — and offers to run
-  `learning-loop` APPLY on the top one. The rewrite is never automatic: surfacing
-  is read-only and the rewrite waits for the human to pick a skill and say go. The
-  threshold is 3 by design — one or two corrections on a skill is noise, three is a
-  pattern worth a focused rewrite. (This morning-review skill is
-  orchestrator-specific and is not copied into this repo; it is described here.)
-
-So the full cycle: corrections get captured nightly into Issues → the morning
-surface names the skills whose backlog crossed the threshold → a human approves a
-`learning-loop` APPLY pass → the skill is rewritten, each fix is proven, and the
-issues are closed on that proof.
-
----
-
-## Repository layout
+## How they connect
 
 ```
-.
-├── README.md
-├── .gitignore                       # excludes secrets.env, .env, *.key
-├── ddl/
-│   ├── postgres.sql                 # Postgres / Supabase (runnable)
-│   ├── sqlserver.sql                # Azure SQL / SQL Server (runnable)
-│   └── portable-ansi.sql            # ANSI reference; documents the two seams
-├── skills/
-│   ├── learning-loop/
-│   │   ├── SKILL.md                 # AUDIT + APPLY
-│   │   └── scripts/
-│   │       ├── tracker.py           # shared Skills/Issues DB helper
-│   │       ├── parse_transcript.py
-│   │       ├── append_lesson.py
-│   │       └── score_history.py
-│   └── skillhub-log/
-│       └── SKILL.md                 # CAPTURE
-└── orchestration/
-    └── skill-tracker-surface.sh     # read-only backlog surfacing
+finished session
+  |
+  +-- skillhub-log --> Skill Tracker: issues and scored runs --> learning-loop APPLY: rewrite the skill, close on proof
+  |        |
+  |        +-------> lessons: ~/.claude/lessons.md, or the project's memory
+  |                       ^
+  +-- dream --------------+  merges the project's memory, tidies lessons.md
 ```
 
----
+- skillhub-log fills the tracker's issue queue; learning-loop APPLY works it down. Every later skillhub-log run scores the skill's runs, and `tracker.py trend` compares the runs before and after a fix, so you can see whether the fix helped.
+- skillhub-log writes lessons; the dream tidies them. Both follow [skills/skillhub-log/lessons-rules.md](skills/skillhub-log/lessons-rules.md).
+- [context-meter](https://github.com/InocuousCabbage/claude-mods), an optional mod, runs skillhub-log at each handoff and the dream every few handoffs. Without it, run the skills by hand.
 
-## Requirements
+## Install
 
-- **Python 3.8+**, standard library only — nothing to install.
-- **`psql`** on `PATH` for `tracker.py` (it shells out to the Postgres client).
-- A Postgres/Supabase database reachable via `SUPABASE_DB_URL` (see above).
+```bash
+claude plugin marketplace add InocuousCabbage/claude-mods
+claude plugin install learning-loop@claude-mods
+```
+
+If you have no SSH key set up for GitHub, set the environment variable `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` before running these commands.
+
+### Load the lessons
+
+Lessons are written to `~/.claude/lessons.md`. Claude Code only loads that file if your `~/.claude/CLAUDE.md` imports it. Add this line to `~/.claude/CLAUDE.md`:
+
+```
+@~/.claude/lessons.md
+```
+
+When skillhub-log writes a lesson and the line is missing, it says so first in its report. No skill edits `CLAUDE.md` for you.
+
+### Requirements
+
+- Claude Code, and Python 3 on the path as `python` (or `python3`). The default setup uses only Python's standard library.
+- A SQL Server tracker (optional, below) also needs `pyodbc`, the Microsoft ODBC Driver 18 for SQL Server and, for a Key Vault password, the `az` CLI.
+
+## The Skill Tracker
+
+The tracker holds three tables: `skills` (one row per skill), `issues` (one row per correction or trouble item) and `runs` (one scored run per skill per session).
+
+**Default: SQLite.** The tracker is one file, `~/.claude/skill-tracker/tracker.db` (under `CLAUDE_CONFIG_DIR` when that is set). It is made on first use, and there is nothing to install. It lives outside the plugin, so updating or removing the plugin keeps your history. On a new machine, `ping` prints `ok, 0 skills, 0 issues`; skillhub-log runs `sync_skills.py` to add a row for each skill when the list is empty.
+
+**Optional: SQL Server or Azure SQL.** Create the tables with [ddl/sqlserver.sql](ddl/sqlserver.sql), then write `~/.claude/skill-tracker/config.json`:
+
+```json
+{
+  "backend": "sqlserver",
+  "server": "<host>",
+  "database": "<db>",
+  "login": "<sql login>",
+  "schema": "skilltracker",
+  "keyvault": { "vault": "<vault name>", "secret": "<secret name>" }
+}
+```
+
+The SQL password is read at call time from that Azure Key Vault secret through the `az` CLI, so you need an `az login` that can read the secret. Instead, you can set `SKILL_TRACKER_CONN` to a full ODBC connection string; it chooses SQL Server whatever the file says, and then `server`, `database`, `login` and `keyvault` are not needed. `schema` defaults to `skilltracker`. With no file at all, the tracker uses SQLite.
+
+**A plugin you maintain.** learning-loop APPLY does not edit an installed plugin's files, because an update replaces them; it writes the fix as a rule in `~/.claude/CLAUDE.md` instead. If you maintain a plugin, name its working copy in `config.json`:
+
+```json
+{
+  "own_plugins": { "learning-loop": "C:/path/to/your/clone" }
+}
+```
+
+`skill-exists` then prints `working_copy=<path>` for that plugin's skills, and APPLY edits the skill in your working copy. It ends its report with what is left for you: commit, bump the version in `.claude-plugin/plugin.json`, push.
+
+### tracker.py commands
+
+From a clone of this repository: `python skills/learning-loop/scripts/tracker.py <command>`.
+
+| Command | What it does |
+|---|---|
+| `ping` | Check the connection; prints `ok, <n> skills, <n> issues`. |
+| `skills [--json] [--min N]` | Every skill: name, open issues, stage. `--min N` keeps those with at least N open. |
+| `skill-exists <name>` | Exit 0 and print `exists`, a tab, `source=<source>` if the row exists; a plugin named in `own_plugins` adds a tab and `working_copy=<path>`. Otherwise print `absent` and exit 1. |
+| `rename-skill <old> <new>` | Move old's issues and runs to new, then delete old's row. Merges into new when it has a row (new's duplicate runs win). |
+| `highest-open` | The skill with the most open issues. |
+| `issues <skill> [--status open\|all]` | That skill's issues as JSON, with origin (default: open only). |
+| `file-issue <skill> --title T --what W [--origin correction\|friction] [--date YYYY-MM-DD]` | File one open issue. |
+| `close-issue <id>` | Close one issue (stamps `closed_at`, UTC). |
+| `recount <skill>` | `open_issues` = count of open issues; `last_updated` = today. |
+| `hold <skill> --title T --what W --evidence E --session ID` | Hold agent trouble for the person's OK, in a local file. |
+| `held [--json \| --dropped]` | Every held item, all sessions, oldest first. `--dropped`: what the person declined, per session. |
+| `file-held <id>...` | File held items as `friction`, remove them, recount. |
+| `drop-held <id>...` | Drop held items; that session will not hold them again. |
+| `record-run <skill> --session ID --started ISO8601 --trigger S --steps S --refs S --exec S --output S --notes TEXT` | Add or replace one scored run. Each S is 1-10 or `na`. |
+| `runs <skill> [--json]` | That skill's scored runs, newest first. |
+| `trend <skill>` | Its runs before and after the last closed fix: `MOVED`, `FLAT` or `REGRESSED`, or "not enough runs". |
+
+Held items live in `~/.claude/skill-tracker/pending/`, one file per session.
+
+### The other scripts
+
+In `skills/learning-loop/scripts/`:
+
+| Script | What it does |
+|---|---|
+| `sync_skills.py [--dry-run]` | Adds a tracker row for every skill Claude Code can use on this machine: personal skills, saved workflows, org skills, plugin skills (named `<plugin>:<skill>`) and built-ins. Never deletes a row. |
+| `parse_transcript.py` | Turns a session transcript into an ordered log of tool calls. With `--session <id> --with-subagents --trouble` it scans a whole session, subagents included, for agent trouble. |
+| `trouble.py` | The agent-trouble scan behind those flags. |
+| `append_lesson.py` | AUDIT: appends a lesson to a `LESSONS.md`. |
+| `score_history.py` | AUDIT: records scores in a `history.json` and judges whether the last fix moved them. |
+| `tracker_config.py`, `store_sqlite.py`, `store_sqlserver.py` | `config.json`, and the two databases behind `tracker.py`. |
+
+`skills/dream/human_lines.py` pulls your own words out of a project's transcripts for the dream.
+
+### Surfacing skills that need work
+
+```bash
+bash orchestration/skill-tracker-surface.sh 3
+```
+
+lists the skills with at least 3 open issues: the candidates for a learning-loop APPLY pass. It only reads. It exits 0 with a list or "nothing to work", and 2 when `tracker.py ping` fails, which is a gap to report, not a clear result.
+
+## Layout
+
+```
+.claude-plugin/plugin.json               the plugin manifest
+skills/skillhub-log/SKILL.md             capture: corrections, agent trouble, run scores, lessons
+skills/skillhub-log/lessons-rules.md     the rules for lessons, shared with the dream
+skills/learning-loop/SKILL.md            AUDIT and APPLY
+skills/learning-loop/scripts/            tracker.py and the scripts above
+skills/dream/                            SKILL.md, human_lines.py, README.md, NOTICE
+ddl/sqlserver.sql                        the tracker's tables on SQL Server or Azure SQL
+orchestration/skill-tracker-surface.sh   lists skills with a backlog worth a rewrite
+tests/                                   unit tests
+```
+
+## Tests
+
+From the root of the repository:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+They use temporary folders and SQLite files, and need no network or SQL Server.
+
+## Platform
+
+Built and tested on Windows 11 (Git Bash and PowerShell, Python 3.14). Not tested on macOS or Linux.
+
+## Credits
+
+The dream is adapted from [grandamenium/dream-skill](https://github.com/grandamenium/dream-skill), which is MIT licensed. See [skills/dream/NOTICE](skills/dream/NOTICE).
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

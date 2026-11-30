@@ -1,0 +1,8 @@
+{
+  "name": "learning-loop",
+  "version": "1.0.0",
+  "description": "Learn from finished sessions: file each correction against the skill that should have handled it, fix a skill from its issues and prove the fix, keep lessons for mistakes no skill covers, and consolidate each project's memory.",
+  "author": {
+    "name": "Ben Joslin"
+  }
+}

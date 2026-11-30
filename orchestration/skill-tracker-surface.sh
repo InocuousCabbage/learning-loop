@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Surface skills whose open-issue backlog has crossed the rewrite threshold.
-# Read-only. Used by morning-review and the skill-capture cron to decide which
+# Read-only. A scheduled job or a daily review can run it to decide which
 # skills learning-loop APPLY should be pointed at. The rewrite itself is never
 # automatic - this only names the candidates for a human GO.
 set -uo pipefail
 MIN="${1:-3}"
-T="$HOME/.claude/skills/learning-loop/scripts/tracker.py"
-if ! python3 "$T" ping >/dev/null 2>&1; then
-  echo "SKILL-TRACKER: connection not configured (SUPABASE_DB_URL) -- cannot surface"; exit 2
+T="$(dirname "$0")/../skills/learning-loop/scripts/tracker.py"
+PY=python; command -v python >/dev/null 2>&1 || PY=python3   # python3 where python is missing
+if ! "$PY" "$T" ping >/dev/null 2>&1; then
+  echo "SKILL-TRACKER: tracker not reachable (tracker.py ping failed; check skill-tracker/config.json) -- cannot surface"; exit 2
 fi
-ROWS=$(python3 "$T" skills --min "$MIN" 2>/dev/null)
+ROWS=$("$PY" "$T" skills --min "$MIN" 2>/dev/null)
 if [ -z "$ROWS" ]; then
   echo "SKILL-TRACKER: no skill has >= ${MIN} open issues (nothing to work)"; exit 0
 fi

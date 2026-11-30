@@ -1,0 +1,12 @@
+The dream skill in this folder is adapted from Dream:
+https://github.com/grandamenium/dream-skill
+
+Adapted on 2026-10-12. The original repository has no LICENSE file (checked on 2026-11-30, at
+commit 228634143517906e3407ecec827890aaf70d5a97). Its README.md ends with this licence line:
+
+    ## License
+
+    MIT
+
+The changes to SKILL.md, this folder's README.md and human_lines.py are part of learning-loop,
+under the LICENSE file at the root of this repository.
